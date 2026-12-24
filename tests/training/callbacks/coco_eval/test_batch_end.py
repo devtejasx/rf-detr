@@ -871,6 +871,33 @@ class TestValidationBatchEndEvalPolicy:
         cb.map_metric.update.assert_called_once()
         cb.map_metric_ema.update.assert_called_once()
 
+    def test_eval_base_model_scores_f1_for_each_model(self) -> None:
+        """eval_base_model=True logs val/F1 for the base model and val/ema_F1 for the EMA model.
+
+        Only the EMA forward finds the object here, so sharing one accumulator would show in both values.
+        """
+        cb = COCOEvalCallback(eval_base_model=True)
+        trainer = _make_trainer(callbacks=[_ema_callback(MagicMock(name="ema_underlying_model"))])
+        trainer.callback_metrics = {}
+        module = _cpu_module()
+        module.postprocess.return_value = [
+            {
+                "boxes": torch.tensor([[90.0, 45.0, 110.0, 55.0]]),
+                "scores": torch.tensor([0.9]),
+                "labels": torch.tensor([1]),
+            }
+        ]
+        cb.setup(trainer, module, stage="fit")
+        cb.on_validation_epoch_start(trainer, module)
+
+        outputs = {"results": _detection_preds(0), "targets": _detection_targets()}
+        cb.on_validation_batch_end(trainer, module, outputs, (torch.zeros(1), None), 0)
+        cb.on_validation_epoch_end(trainer, module)
+
+        assert float(trainer.callback_metrics["val/F1"]) == pytest.approx(0.0)
+        assert float(trainer.callback_metrics["val/ema_F1"]) == pytest.approx(1.0)
+        assert cb._f1_ema_local == {}
+
     @pytest.mark.xla
     def test_eval_base_model_syncs_each_forward_before_its_host_conversion(self) -> None:
         """The base+EMA policy builds two lazy graphs, so its second XLA sync follows the EMA forward.

@@ -263,13 +263,41 @@ class TestBuildTrainerCallbacks:
                 "val/ema_mAR",
                 id="segmentation-mar-metric-has-no-dedicated-mask-mar-falls-back-to-bbox-mar",
             ),
+            pytest.param(
+                lambda p: _tc(p, use_ema=True, best_model_metric="f1"),
+                _mc,
+                "val/F1",
+                "val/ema_F1",
+                id="detection-f1-metric",
+            ),
+            pytest.param(
+                lambda p: _tc(p, use_ema=False, best_model_metric="f1"),
+                _mc,
+                "val/F1",
+                None,
+                id="detection-f1-metric-without-ema-has-no-ema-monitor",
+            ),
+            pytest.param(
+                lambda p: _tc(p, use_ema=True, best_model_metric="f1"),
+                lambda: _mc(segmentation_head=True),
+                "val/F1",
+                "val/ema_F1",
+                id="segmentation-f1-metric-shares-the-key",
+            ),
+            pytest.param(
+                lambda p: _kp_tc(p, use_ema=True, best_model_metric="f1"),
+                _kp_preview_mc,
+                "val/F1",
+                "val/ema_F1",
+                id="keypoint-f1-metric-shares-the-key",
+            ),
         ],
     )
     def test_best_model_monitor_selection(self, tmp_path, make_tc, make_mc, expected_monitor, expected_monitor_ema):
         """BestModelCallback.monitor/._monitor_ema select the metric key matching task and best_model_metric.
 
         Detection ranks by mAP by default and mAR when best_model_metric='mar'; keypoint and segmentation swap in their
-        own AP/AR metric families; the EMA monitor is only set when EMA is enabled.
+        own AP/AR metric families; 'f1' is one key for every task; the EMA monitor is only set when EMA is enabled.
         """
         best_cb = _find_callback(build_trainer(make_tc(tmp_path), make_mc()), BestModelCallback)
         assert best_cb.monitor == expected_monitor
@@ -314,6 +342,13 @@ class TestBuildTrainerCallbacks:
                 id="mar-has-no-gated-variant",
             ),
             pytest.param(
+                lambda p: _tc(p, use_ema=True, min_class_support=5, best_model_metric="f1"),
+                _mc,
+                "val/F1",
+                "val/ema_F1",
+                id="f1-applies-the-floor-under-its-own-key",
+            ),
+            pytest.param(
                 lambda p: _kp_tc(p, use_ema=True, min_class_support=5),
                 _kp_preview_mc,
                 "val/keypoint_map_50_95",
@@ -338,6 +373,7 @@ class TestBuildTrainerCallbacks:
         assert early._monitor_regular == "val/mAP_50_95_gated"
         assert early._monitor_ema == "val/ema_mAP_50_95_gated"
 
+    @pytest.mark.parametrize("metric", ["map", "f1"])
     @pytest.mark.parametrize(
         ("saved_floor", "resumed_floor", "restores_state"),
         [
@@ -349,10 +385,12 @@ class TestBuildTrainerCallbacks:
         ],
     )
     def test_support_floor_controls_selection_state_restore(
-        self, tmp_path: Path, saved_floor: int, resumed_floor: int, restores_state: bool
+        self, tmp_path: Path, saved_floor: int, resumed_floor: int, restores_state: bool, metric: str
     ) -> None:
         """Lightning loads best-score and patience history only for the same support floor."""
-        saved = build_trainer(_tc(tmp_path, min_class_support=saved_floor, early_stopping=True), _mc())
+        saved = build_trainer(
+            _tc(tmp_path, min_class_support=saved_floor, early_stopping=True, best_model_metric=metric), _mc()
+        )
         saved_best = _find_callback(saved, BestModelCallback)
         saved_early = _find_callback(saved, RFDETREarlyStopping)
         saved_best.best_model_score = torch.tensor(0.75)
@@ -365,7 +403,9 @@ class TestBuildTrainerCallbacks:
             }
         }
 
-        resumed = build_trainer(_tc(tmp_path, min_class_support=resumed_floor, early_stopping=True), _mc())
+        resumed = build_trainer(
+            _tc(tmp_path, min_class_support=resumed_floor, early_stopping=True, best_model_metric=metric), _mc()
+        )
         _call_callbacks_load_state_dict(resumed, checkpoint)
 
         best = _find_callback(resumed, BestModelCallback)
@@ -525,6 +565,13 @@ class TestBuildTrainerCallbacks:
                 "val/mAR",
                 "val/ema_mAR",
                 id="segmentation-mar-metric-uses-bbox-mar-keys-when-ema-enabled",
+            ),
+            pytest.param(
+                lambda p: _tc(p, early_stopping=True, early_stopping_use_ema=True, best_model_metric="f1"),
+                _mc,
+                "val/F1",
+                "val/ema_F1",
+                id="f1-metric-watches-f1",
             ),
         ],
     )
@@ -1051,3 +1098,109 @@ class TestMinClassSupportModelSelection:
         assert ("val/mAP_50_95_gated" in trainer.callback_metrics) is (min_class_support > 0)
         assert float(best_cb.best_model_score) == pytest.approx(expected_best_score, abs=1e-4)
         assert saved_epochs[-1] == expected_best_epoch
+
+
+class TestF1ModelSelection:
+    """A real fit with best_model_metric='f1' keeps the epoch with the best F1, for the model that was scored."""
+
+    @pytest.mark.parametrize(
+        ("metric", "use_ema", "eval_base_model", "expected_source", "expected_best_epoch"),
+        [
+            pytest.param("map", False, False, "regular", 0, id="map-prefers-tight-boxes"),
+            pytest.param("f1", False, False, "regular", 1, id="f1-prefers-finding-every-object"),
+            pytest.param("f1", True, False, "ema", 1, id="f1-only-ema-model-evaluated"),
+            pytest.param("f1", True, True, "ema", 1, id="f1-both-models-evaluated"),
+        ],
+    )
+    def test_real_fit_selects_best_epoch_on_f1(
+        self,
+        base_model_config,
+        base_train_config,
+        mocker: MockerFixture,
+        metric,
+        use_ema,
+        eval_base_model,
+        expected_source,
+        expected_best_epoch,
+    ):
+        """Epoch 0 finds three of five objects with exact boxes, epoch 1 finds all five with loose ones.
+
+        mAP@50:95 rewards the exact boxes and F1 at IoU 0.5 the found objects, so the metrics disagree on the best
+        epoch. When both models are evaluated the base model does the reverse and scores lower at its best, so an EMA
+        monitor reading the base model's F1 would keep the wrong epoch.
+        """
+        from rfdetr.training.module_data import RFDETRDataModule
+        from rfdetr.training.module_model import RFDETRModelModule
+        from tests.training.helpers import _FakeCriterion, _make_param_dicts, _TinyModel
+
+        mc = base_model_config()
+        tc = base_train_config(
+            epochs=2,
+            use_ema=use_ema,
+            eval_base_model=eval_base_model,
+            run_test=False,
+            best_model_metric=metric,
+        )
+        module_holder: list[RFDETRModelModule] = []
+        calls = {"postprocess": 0}
+
+        def _scripted_postprocess(outputs, orig_sizes):
+            # With eval_base_model=True every batch is scored for the base model first, then for the EMA model.
+            scores_base_beside_ema = use_ema and eval_base_model and calls["postprocess"] % 2 == 0
+            calls["postprocess"] += 1
+            finds_all = module_holder[0].trainer.current_epoch == 1
+            if scores_base_beside_ema:
+                finds_all = not finds_all
+            results = []
+            for height, width in orig_sizes.tolist():
+                # (class, normalised xyxy): the ground truth, whose class-2 box is only in the 32-pixel-wide image.
+                objects = [(1, [0.25, 0.25, 0.75, 0.75])] + ([(2, [0.05, 0.05, 0.25, 0.25])] if width == 32 else [])
+                if finds_all:
+                    # Keep 62% of the width: IoU 0.62 is a match for F1 and for three of the ten mAP thresholds.
+                    objects = [(label, [x0, y0, x0 + 0.62 * (x1 - x0), y1]) for label, (x0, y0, x1, y1) in objects]
+                    if scores_base_beside_ema:
+                        objects = [(label, box) for label, box in objects if label == 1]
+                elif width >= 34:
+                    objects = []
+                scale = torch.tensor([width, height, width, height], dtype=torch.float32)
+                results.append(
+                    {
+                        "boxes": torch.tensor([box for _, box in objects]).reshape(-1, 4) * scale,
+                        "scores": torch.full((len(objects),), 0.9),
+                        "labels": torch.tensor([label for label, _ in objects], dtype=torch.long),
+                    }
+                )
+            return results
+
+        mocker.patch("rfdetr.training.module_model.build_model_from_config", return_value=_TinyModel())
+        mocker.patch(
+            "rfdetr.training.module_model.build_criterion_from_config",
+            return_value=(_FakeCriterion(), MagicMock(side_effect=_scripted_postprocess)),
+        )
+        mocker.patch("rfdetr.training.module_data.build_dataset", return_value=_LongTailDataset())
+        mocker.patch(
+            "rfdetr.training._module_optim.get_param_dict",
+            side_effect=lambda args, model: _make_param_dicts(model),
+        )
+
+        module = RFDETRModelModule(mc, tc)
+        module_holder.append(module)
+        trainer = build_trainer(
+            tc,
+            mc,
+            accelerator="cpu",
+            num_sanity_val_steps=0,
+            enable_progress_bar=False,
+            enable_model_summary=False,
+            logger=False,
+        )
+        trainer.fit(module, datamodule=RFDETRDataModule(mc, tc))
+
+        output_dir = Path(tc.output_dir)
+        total = torch.load(output_dir / "checkpoint_best_total.pth", map_location="cpu", weights_only=False)
+        assert total["best_total_source"] == expected_source
+        # The promoted file is stripped of its epoch, so read it from the file it was copied from.
+        best = torch.load(output_dir / f"checkpoint_best_{expected_source}.pth", map_location="cpu", weights_only=False)
+        assert best["epoch"] == expected_best_epoch
+        scored_model_f1 = trainer.callback_metrics["val/ema_F1" if use_ema else "val/F1"]
+        assert float(scored_model_f1) == pytest.approx(1.0, abs=1e-4)

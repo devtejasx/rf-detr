@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Added migration guides for YOLOv8, YOLO11, YOLO26 and RT-DETR. Each guide compares licensing, charts COCO accuracy against latency and shows how to switch to RF-DETR in Python. ([#1919](https://github.com/roboflow/rf-detr/pull/1919))
+- `best_model_metric="f1"` selects the best checkpoint and drives early stopping on `val/F1`, the macro F1 at IoU 0.5 and the confidence threshold that maximizes it. Validation also logs `val/ema_F1`, `val/ema_precision` and `val/ema_recall` for the EMA model; with `eval_base_model=True` this scores the EMA predictions separately from the base model's. ([#1857](https://github.com/roboflow/rf-detr/issues/1857))
 
 ### Fixed
 

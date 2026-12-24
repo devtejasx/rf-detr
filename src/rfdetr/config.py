@@ -1210,9 +1210,8 @@ class TrainConfig(BaseConfig):
     # real number. val/ema_* is always the EMA track and is what the EMA checkpoint monitor reads.
     # The EMA-only path mirrors aggregate mAP/mAR and per-class AP onto the primary namespace; val/ema_* remains
     # available for explicit EMA monitors. The printed summary table is titled "val (ema)" when the base model was
-    # not evaluated. val/F1 has no parallel EMA-tracked
-    # accumulator and always follows validation_step's own forward — under the default that is the EMA
-    # model, which now agrees with the mAP under the same key.
+    # not evaluated. val/F1 always follows validation_step's own forward — under the default that is the EMA
+    # model, which agrees with the mAP under the same key. val/ema_F1 is the EMA track, as for mAP.
     eval_base_model: bool = False
     num_workers: int = 2
     weight_decay: float = 1e-4
@@ -1235,14 +1234,16 @@ class TrainConfig(BaseConfig):
             "The direct CPU accelerator always uses full fp32."
         ),
     )
-    best_model_metric: Literal["map", "mar"] = Field(
+    best_model_metric: Literal["map", "mar", "f1"] = Field(
         default="map",
         description=(
             "Validation metric that selects the best checkpoint, and (when early_stopping=True) "
             "that early stopping monitors. 'map' (default) uses the task's mAP@50:95 (keypoint OKS "
             "AP, segmentation mask AP, or box AP). 'mar' uses box mAR at the configured eval_max_dets "
             "for detection and segmentation, and keypoint mAR (OKS-based) at fixed COCO maxDets=20. "
-            "Segmentation mAR is box-level because torchmetrics does not expose a separate mask mAR."
+            "Segmentation mAR is box-level because torchmetrics does not expose a separate mask mAR. "
+            "'f1' uses macro F1 at IoU 0.5 and the confidence threshold that maximises it, over masks for "
+            "segmentation and boxes otherwise, for the classes that meet min_class_support."
         ),
     )
     early_stopping: bool = False
@@ -1271,7 +1272,8 @@ class TrainConfig(BaseConfig):
             "reported per class (table rows with a Support column, and AP keys). When above "
             "0 and best_model_metric='map', best-checkpoint selection and early stopping monitor the gated metric, "
             "so a class with a handful of instances cannot swing model selection; keypoint models keep their ungated "
-            "OKS monitor. 0 disables gating."
+            "OKS monitor. best_model_metric='f1' monitors the macro-F1, which applies the floor itself. "
+            "0 disables gating."
         ),
     )
     class_agnostic_eval: bool = Field(

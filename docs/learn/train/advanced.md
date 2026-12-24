@@ -199,8 +199,9 @@ The monitored metric depends on the model:
 | ----------------------------------- | --------- | ------------ | ---------------- |
 | `best_model_metric="map"` (default) | box mAP   | mask mAP     | COCO keypoint AP |
 | `best_model_metric="mar"`           | box mAR   | box mAR      | keypoint mAR     |
+| `best_model_metric="f1"`            | box F1    | mask F1      | box F1           |
 
-mAR for detection and segmentation is evaluated using the configured `eval_max_dets` limit, while keypoint mAR uses fixed COCO `maxDets=20`.
+mAR for detection and segmentation is evaluated using the configured `eval_max_dets` limit, while keypoint mAR uses fixed COCO `maxDets=20`. F1 is `val/F1`: macro F1 at IoU 0.5 and the confidence threshold that maximizes it.
 
 ### Basic Usage
 
@@ -242,12 +243,12 @@ mAR for detection and segmentation is evaluated using the configured `eval_max_d
 
 ### Configuration Options
 
-| Parameter                  | Default | Description                                                        |
-| -------------------------- | ------- | ------------------------------------------------------------------ |
-| `early_stopping_patience`  | 10      | Validation checks without improvement before stopping              |
-| `early_stopping_min_delta` | 0.001   | Minimum metric change to count as improvement                      |
-| `early_stopping_use_ema`   | False   | Use EMA model metrics for comparisons                              |
-| `best_model_metric`        | "map"   | Metric family for best checkpoint / early stopping: "map" or "mar" |
+| Parameter                  | Default | Description                                                              |
+| -------------------------- | ------- | ------------------------------------------------------------------------ |
+| `early_stopping_patience`  | 10      | Validation checks without improvement before stopping                    |
+| `early_stopping_min_delta` | 0.001   | Minimum metric change to count as improvement                            |
+| `early_stopping_use_ema`   | False   | Use EMA model metrics for comparisons                                    |
+| `best_model_metric`        | "map"   | Metric family for best checkpoint / early stopping: "map", "mar" or "f1" |
 
 ### Advanced Example
 

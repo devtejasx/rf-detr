@@ -277,7 +277,7 @@ If your file is refused, use one of these:
 
 #### Changing the class support threshold resets checkpoint selection
 
-When resuming detection or segmentation training with `best_model_metric="map"`, keep `min_class_support` at its saved value to restore the best score and early-stopping patience. Changing the threshold, including enabling or disabling it, resets that history.
+When resuming detection or segmentation training with `best_model_metric="map"`, or any training with `best_model_metric="f1"`, keep `min_class_support` at its saved value to restore the best score and early-stopping patience. Changing the threshold, including enabling or disabling it, resets that history.
 
 #### A 3-channel checkpoint cannot be resumed with another `num_channels`
 

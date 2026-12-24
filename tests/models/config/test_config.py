@@ -390,14 +390,15 @@ class TestTrainConfigT42PromotedFields:
         """
         assert _make_train_config(tmp_path, clip_max_norm=0.0).clip_max_norm == pytest.approx(0.0)
 
-    def test_best_model_metric_accepts_mar(self, tmp_path):
-        """best_model_metric accepts 'mar' to rank checkpoints/early-stop by recall instead of mAP."""
-        assert _make_train_config(tmp_path, best_model_metric="mar").best_model_metric == "mar"
+    @pytest.mark.parametrize("metric", ["mar", "f1"])
+    def test_best_model_metric_accepts_mar_and_f1(self, tmp_path, metric):
+        """best_model_metric accepts 'mar' and 'f1' to rank checkpoints/early-stop by recall or F1 instead of mAP."""
+        assert _make_train_config(tmp_path, best_model_metric=metric).best_model_metric == metric
 
     def test_best_model_metric_rejects_invalid_value(self, tmp_path):
-        """best_model_metric rejects any value outside the 'map'/'mar' literal."""
+        """best_model_metric rejects any value outside the 'map'/'mar'/'f1' literal."""
         with pytest.raises(ValidationError):
-            _make_train_config(tmp_path, best_model_metric="f1")
+            _make_train_config(tmp_path, best_model_metric="precision")
 
     @pytest.mark.parametrize(
         "value",

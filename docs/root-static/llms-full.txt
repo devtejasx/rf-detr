@@ -185,7 +185,7 @@ dataset/
 ### Checkpoint Types
 
 After training, the `output_dir` contains:
-- `checkpoint_best_total.pth` — best checkpoint for production, selected by task mAP by default or mAR with `best_model_metric="mar"`
+- `checkpoint_best_total.pth` — best checkpoint for production, selected by task mAP by default, mAR with `best_model_metric="mar"` or F1 with `best_model_metric="f1"`
 - `checkpoint_<epoch>.ckpt` — full checkpoint every `checkpoint_interval` epochs
 - `last.ckpt` — latest full checkpoint, written every epoch when `checkpoint_interval` differs from 1
 

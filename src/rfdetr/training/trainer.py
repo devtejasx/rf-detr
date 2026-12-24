@@ -325,6 +325,7 @@ def _preserve_csv_history_across_resume(csv_logger: CSVLogger, output_dir: str |
 _BEST_MODEL_MONITOR_KEYS: dict[str, tuple[str, str, str]] = {
     "map": ("keypoint_map_50_95", "segm_mAP_50_95", "mAP_50_95"),
     "mar": ("keypoint_mAR", "mAR", "mAR"),
+    "f1": ("F1", "F1", "F1"),
 }
 
 
@@ -402,7 +403,8 @@ def _append_training_callbacks(
 
     # Metric key per task, selected by TrainConfig.best_model_metric. "mar" reuses the box-level
     # val/mAR for both detection and segmentation (torchmetrics does not expose a separate mask
-    # mAR), and the OKS-based val/keypoint_mAR for the keypoint task.
+    # mAR), and the OKS-based val/keypoint_mAR for the keypoint task. "f1" is one key for every task: the sweep matches
+    # masks for segmentation and boxes otherwise.
     kp_key, segm_key, det_key = _BEST_MODEL_MONITOR_KEYS[tc.best_model_metric]
     if has_keypoints:
         monitor_regular = f"val/{kp_key}"
@@ -414,9 +416,11 @@ def _append_training_callbacks(
         monitor_regular = f"val/{det_key}"
         early_stopping_monitor_ema = f"val/ema_{det_key}"
     # Under a support floor, selection follows the gated mAP COCOEvalCallback logs beside the all-class one.
-    # Only box/mask mAP has a gated variant: mAR and the OKS keypoint metrics stay ungated.
-    selection_support_floor = tc.min_class_support if tc.best_model_metric == "map" and not has_keypoints else 0
-    if selection_support_floor > 0:
+    # Only box/mask mAP has a gated variant: mAR and the OKS keypoint metrics stay ungated. F1 applies the floor
+    # under its own key, so its history depends on the floor too although the key does not change.
+    uses_gated_map = tc.best_model_metric == "map" and not has_keypoints
+    selection_support_floor = tc.min_class_support if uses_gated_map or tc.best_model_metric == "f1" else 0
+    if uses_gated_map and selection_support_floor > 0:
         monitor_regular += "_gated"
         early_stopping_monitor_ema += "_gated"
     monitor_ema = early_stopping_monitor_ema if enable_ema else None

@@ -657,12 +657,44 @@ class TestOnValidationEpochEnd:
         ]
         targets = [{"boxes": torch.tensor([[0.0, 0.0, 10.0, 10.0]]), "labels": torch.tensor([1])}]
         merge_matching_data(cb._f1_local, build_matching_data(preds, targets))
+        trainer = _make_trainer()
+        trainer.callback_metrics = {}  # the mirror republishes whatever the EMA block wrote here
         module = _make_pl_module()
 
-        cb.on_validation_epoch_end(_make_trainer(), module)
+        cb.on_validation_epoch_end(trainer, module)
 
         f1_call = next(c for c in module.log.call_args_list if c.args[0] == "val/F1")
         assert f1_call.args[1] == pytest.approx(1.0)
+
+    @pytest.mark.parametrize("metric", ["F1", "precision", "recall"])
+    def test_f1_metrics_reach_ema_and_primary_keys_once_per_epoch(self, cb: COCOEvalCallback, metric: str) -> None:
+        """An EMA-only epoch logs F1 under both keys once, with this epoch's value rather than the previous one's.
+
+        ``callback_metrics`` keeps last epoch's ``val/ema_F1``, which the mirror would copy onto ``val/F1`` if it ran
+        before the sweep.
+        """
+        trainer = _make_trainer()
+        trainer.callback_metrics = {f"val/ema_{metric}": torch.tensor(0.25)}
+        cb._f1_local = _one_match_f1_state()
+        module = _make_pl_module()
+
+        cb.on_validation_epoch_end(trainer, module)
+
+        for key in (f"val/ema_{metric}", f"val/{metric}"):
+            assert [float(c.args[1]) for c in module.log.call_args_list if c.args[0] == key] == [pytest.approx(1.0)]
+            assert float(trainer.callback_metrics[key]) == pytest.approx(1.0)
+
+    def test_no_ema_f1_logged_when_ema_not_yet_warmed_up(self, cb: COCOEvalCallback) -> None:
+        """Without an averaged model the matches are the base model's, so val/ema_F1 must stay absent."""
+        cb._ema_has_updates = False
+        cb._f1_local = _one_match_f1_state()
+        trainer = _make_trainer()
+        trainer.callback_metrics = {}
+
+        cb.on_validation_epoch_end(trainer, _make_pl_module())
+
+        assert float(trainer.callback_metrics["val/F1"]) == pytest.approx(1.0)
+        assert "val/ema_F1" not in trainer.callback_metrics
 
     def test_prints_summary_table_when_base_metric_is_empty(self, mocker: MockerFixture) -> None:
         """Regression for #1285: the console summary table is also part of "validation output".

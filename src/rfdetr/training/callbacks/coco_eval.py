@@ -129,7 +129,7 @@ class COCOEvalCallback(_CocoReportingMixin, Callback):
       ``torchmetrics.detection.MeanAveragePrecision``.
     - Per-class ``val/AP/<name>`` when class names are available.
     - ``val/F1``, ``val/precision``, ``val/recall`` from a confidence-threshold
-      sweep over compact per-class matching data (DDP-safe).
+      sweep over compact per-class matching data (DDP-safe), with ``val/ema_`` variants when the EMA model is evaluated.
 
     For segmentation models (``segmentation=True``) additional metrics ``val/segm_mAP_50_95`` and ``val/segm_mAP_50``
     are logged.
@@ -201,6 +201,9 @@ class COCOEvalCallback(_CocoReportingMixin, Callback):
         self._cat_id_to_name: dict[int, str] = {}
         self._f1_local: dict[int, dict[str, Any]] = init_matching_accumulator()
         self._f1_train_local: dict[int, dict[str, Any]] = init_matching_accumulator()
+        # Filled only by the separate EMA forward of eval_base_model=True; otherwise _f1_local already holds the EMA
+        # model's matches.
+        self._f1_ema_local: dict[int, dict[str, Any]] = init_matching_accumulator()
         # Whether the EMA metric received ≥1 update this epoch.  Gates the EMA cross-rank
         # sync so it is issued symmetrically on all DDP ranks (see _should_compute_ema).
         self._ema_has_updates: bool = False
@@ -395,7 +398,7 @@ class COCOEvalCallback(_CocoReportingMixin, Callback):
         """
         self.map_metric.reset()
         self._reset_agnostic_metric()
-        self._f1_local = init_matching_accumulator()
+        self._reset_f1_local("val")
         self._reset_keypoint_split("val")
         self._reset_keypoint_split("val_ema")
         self._reset_padding_filter(getattr(trainer, "val_dataloaders", None))
@@ -530,10 +533,9 @@ class COCOEvalCallback(_CocoReportingMixin, Callback):
         the EMA score onto the primary key so monitors keep receiving a real number, and ``BestModelCallback``
         suppresses its base-weights track for the same reason (see its ``evaluates_base_model`` argument).
 
-        The macro-F1 sweep (``val/F1``) has no parallel EMA-tracked accumulator and always follows
-        ``validation_step``'s own forward — which under the default is the same EMA model the mirrored
-        ``val/mAP_50_95`` reports, so the two agree. Under ``eval_base_model=True`` both follow the base model
-        instead, and the EMA track has no F1 counterpart.
+        The macro-F1 sweep (``val/F1``) always follows ``validation_step``'s own forward — which under the default is
+        the same EMA model the mirrored ``val/mAP_50_95`` reports, so the two agree. Under ``eval_base_model=True`` both
+        follow the base model instead, and the matches of the separate EMA forward are swept into ``val/ema_F1``.
 
         Args:
             trainer: The PTL Trainer.
@@ -623,6 +625,9 @@ class COCOEvalCallback(_CocoReportingMixin, Callback):
                 else targets
             )
             self.map_metric_ema.update(ema_preds, ema_targets)
+            merge_matching_data(
+                self._f1_ema_local, build_matching_data(ema_preds, ema_targets, iou_threshold=0.5, iou_type=iou_type)
+            )
             self._update_keypoint_oks_metric(
                 trainer,
                 {"results": ema_results, "targets": outputs["targets"]},
@@ -646,7 +651,7 @@ class COCOEvalCallback(_CocoReportingMixin, Callback):
                 if self.map_metric_ema is not None:
                     self.map_metric_ema.reset()
                 self._reset_agnostic_metric()
-                self._f1_local = init_matching_accumulator()
+                self._reset_f1_local("val")
                 self._reset_keypoint_split("val")
                 self._reset_keypoint_split("val_ema")
                 return
@@ -881,9 +886,10 @@ class COCOEvalCallback(_CocoReportingMixin, Callback):
             primary_key = f"{split}/{metric_name}"
             value = trainer.callback_metrics[key]
             trainer.callback_metrics[primary_key] = value
-            # Headline AP keeps its progress-bar slot: `_compute_and_log` shows `{split}/mAP_50_95` there on a
-            # base-model epoch, so a default (EMA-only) epoch would otherwise silently lose it from the bar.
-            prog_bar = metric_name.lower().endswith("map_50_95")
+            # Headline AP and F1 keep their progress-bar slots: `_compute_and_log` shows `{split}/mAP_50_95` and
+            # `{split}/F1` there on a base-model epoch, so a default (EMA-only) epoch would otherwise silently lose
+            # them from the bar.
+            prog_bar = metric_name == "F1" or metric_name.lower().endswith("map_50_95")
             pl_module.log(primary_key, value, prog_bar=prog_bar, logger=True, on_step=False, on_epoch=True)
 
     def _compute_and_log_f1_metrics(
@@ -893,6 +899,7 @@ class COCOEvalCallback(_CocoReportingMixin, Callback):
         split: str,
         f1_local: dict[int, dict[str, Any]],
         merged: dict[int, dict[str, Any]] | None = None,
+        metric_prefix: str = "",
     ) -> tuple[dict[str, float], dict[int, dict[str, float]]]:
         """Sweep confidence thresholds over ``f1_local``, log ``{split}/F1`` (+precision/recall), return per-class F1.
 
@@ -910,6 +917,7 @@ class COCOEvalCallback(_CocoReportingMixin, Callback):
             f1_local: Per-category matching accumulator for this split.
             merged: ``f1_local`` already merged across ranks by the caller (who needed the per-class ground-truth
                 counts first); ``None`` merges it here.
+            metric_prefix: ``"ema_"`` when ``f1_local`` holds the EMA model's matches.
 
         Returns:
             ``(overall, f1_by_cid)`` — ``overall`` has keys ``"F1"``, ``"Precision"``, ``"Recall"``; ``f1_by_cid``
@@ -944,12 +952,13 @@ class COCOEvalCallback(_CocoReportingMixin, Callback):
                 }
         else:
             overall = {"F1": 0.0, "Precision": 0.0, "Recall": 0.0}
-        pl_module.log(f"{split}/F1", overall["F1"], prog_bar=True, logger=True, on_step=False, on_epoch=True)
-        pl_module.log(f"{split}/precision", overall["Precision"], logger=True, on_step=False, on_epoch=True)
-        pl_module.log(f"{split}/recall", overall["Recall"], logger=True, on_step=False, on_epoch=True)
-        trainer.callback_metrics[f"{split}/F1"] = torch.tensor(overall["F1"])
-        trainer.callback_metrics[f"{split}/precision"] = torch.tensor(overall["Precision"])
-        trainer.callback_metrics[f"{split}/recall"] = torch.tensor(overall["Recall"])
+        key = f"{split}/{metric_prefix}"
+        pl_module.log(f"{key}F1", overall["F1"], prog_bar=True, logger=True, on_step=False, on_epoch=True)
+        pl_module.log(f"{key}precision", overall["Precision"], logger=True, on_step=False, on_epoch=True)
+        pl_module.log(f"{key}recall", overall["Recall"], logger=True, on_step=False, on_epoch=True)
+        trainer.callback_metrics[f"{key}F1"] = torch.tensor(overall["F1"])
+        trainer.callback_metrics[f"{key}precision"] = torch.tensor(overall["Precision"])
+        trainer.callback_metrics[f"{key}recall"] = torch.tensor(overall["Recall"])
         return overall, f1_by_cid
 
     def _any_rank_has_updates(self, metric: Any, pl_module: Any) -> bool:
@@ -1022,6 +1031,22 @@ class COCOEvalCallback(_CocoReportingMixin, Callback):
                     trainer, pl_module, split, pfx, mar_key, eligible_cids
                 )
                 agnostic_overall = self._compute_and_log_agnostic_map(trainer, pl_module, split)
+                # f1_local accumulates every batch's matching data unconditionally in
+                # on_validation_batch_end (merge_matching_data runs outside the used_ema_forward
+                # branch), independent of which mAP track a batch's predictions were routed to.
+                # When the base model is not evaluated `metric` never updates but f1_local does — computing it here
+                # instead of via the unconditional _reset_f1_local below prevents val/F1 from
+                # silently going unlogged even though real matching data was collected (#1285).
+                # Those matches are the EMA model's, so they are logged under ema_ first and the mirror below copies
+                # them to val/F1. The mirror also copies last epoch's ema_F1 if this ran after it.
+                f1_overall, f1_by_cid = self._compute_and_log_f1_metrics(
+                    trainer,
+                    pl_module,
+                    split,
+                    f1_local,
+                    merged=merged,
+                    metric_prefix="ema_" if should_compute_ema else "",
+                )
                 if should_compute_ema:
                     self._compute_and_log_keypoint_map(
                         "val_ema", pl_module, trainer, log_split="val", metric_prefix="ema_"
@@ -1029,15 +1054,6 @@ class COCOEvalCallback(_CocoReportingMixin, Callback):
                     self._mirror_ema_metrics_to_primary_keys(trainer, pl_module, split)
                 else:
                     self._reset_keypoint_split("val_ema")
-                # f1_local accumulates every batch's matching data unconditionally in
-                # on_validation_batch_end (merge_matching_data runs outside the used_ema_forward
-                # branch), independent of which mAP track a batch's predictions were routed to.
-                # When the base model is not evaluated `metric` never updates but f1_local does — computing it here
-                # instead of via the unconditional _reset_f1_local below prevents val/F1 from
-                # silently going unlogged even though real matching data was collected (#1285).
-                f1_overall, f1_by_cid = self._compute_and_log_f1_metrics(
-                    trainer, pl_module, split, f1_local, merged=merged
-                )
                 # The normal per-class/table path below only ever reads from the base `metric`,
                 # which never has data here — without this, an EMA-only epoch prints no console table
                 # for the whole run even though ema_metrics has real per-class data (#1285).
@@ -1115,6 +1131,9 @@ class COCOEvalCallback(_CocoReportingMixin, Callback):
         # building the unified per-class table rows below.
         f1_overall, f1_by_cid = self._compute_and_log_f1_metrics(trainer, pl_module, split, f1_local, merged=merged)
         overall.update(f1_overall)
+        # Every rank agrees on should_compute_ema, so the merge inside stays symmetric under DDP.
+        if should_compute_ema and self._eval_base_model:
+            self._compute_and_log_f1_metrics(trainer, pl_module, split, self._f1_ema_local, metric_prefix="ema_")
 
         # Defensive normalization, not currently triggered: OnePassCocoMeanAveragePrecision.compute()
         # (coco_map.py) always returns `classes` and `*_per_class` as 1-d tensors, even for a single
@@ -1580,6 +1599,7 @@ class COCOEvalCallback(_CocoReportingMixin, Callback):
             self._f1_train_local = init_matching_accumulator()
         else:
             self._f1_local = init_matching_accumulator()
+            self._f1_ema_local = init_matching_accumulator()
 
     def _get_ema_callback(self, trainer: Any) -> Any:
         """Return the EMA callback instance, or ``None`` if not present."""
